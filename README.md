@@ -100,7 +100,7 @@ Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
 ```
-Fill in your Firebase credentials in `.env`:
+Fill in your Firebase public web configuration in `.env`:
 ```env
 VITE_FIREBASE_API_KEY=your_api_key
 VITE_FIREBASE_AUTH_DOMAIN=your_project.firebaseapp.com
@@ -109,6 +109,12 @@ VITE_FIREBASE_STORAGE_BUCKET=your_project.firebasestorage.app
 VITE_FIREBASE_MESSAGING_SENDER_ID=your_sender_id
 VITE_FIREBASE_APP_ID=your_app_id
 VITE_FIREBASE_MEASUREMENT_ID=your_measurement_id
+
+# Optional: Firebase App Check (recommended for production)
+VITE_FIREBASE_APPCHECK_SITE_KEY=your_recaptcha_site_key
+VITE_FIREBASE_APPCHECK_PROVIDER=v3
+# Local dev only (never set in production builds)
+VITE_FIREBASE_APPCHECK_DEBUG_TOKEN=
 ```
 
 ### 3. Install Dependencies

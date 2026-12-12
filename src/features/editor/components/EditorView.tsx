@@ -1,5 +1,5 @@
-import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import React, { useState, useRef, useCallback, useEffect, useMemo, lazy, Suspense } from 'react';
+import { useParams, useNavigate, Navigate } from 'react-router-dom';
 import {
   Box,
   Container,
@@ -56,11 +56,34 @@ import { ThemeMode, AccentColor } from '../../../theme';
 import { ThemeToggle } from '../../../components/common/ThemeToggle';
 import { RecentPads } from '../../../components/common/RecentPads';
 import { PresenceIndicator } from './PresenceIndicator';
-import { MarkdownPreview } from './MarkdownPreview';
-import { FindReplace } from './FindReplace';
 import { StatusBar } from './StatusBar';
-import { VersionHistory } from './VersionHistory';
-import { QRShare } from './QRShare';
+import { LineNumberGutter } from './LineNumberGutter';
+import {
+  isValidSlug,
+  normalizeSlug,
+  sanitizeFilename,
+  safeAddRecentPad,
+  safeGetRecentPads,
+  safeGetLineNumbers,
+  safeSetLineNumbers,
+  safeGetFontSize,
+  safeSetFontSize,
+  MAX_IMPORT_FILE_BYTES,
+} from '../../../utils/security';
+
+// Lazy-load heavy optional panels (Markdown parser, QR generator, Find/Replace, Version History)
+const MarkdownPreview = lazy(() =>
+  import('./MarkdownPreview').then((m) => ({ default: m.MarkdownPreview })),
+);
+const FindReplace = lazy(() =>
+  import('./FindReplace').then((m) => ({ default: m.FindReplace })),
+);
+const VersionHistory = lazy(() =>
+  import('./VersionHistory').then((m) => ({ default: m.VersionHistory })),
+);
+const QRShare = lazy(() =>
+  import('./QRShare').then((m) => ({ default: m.QRShare })),
+);
 
 interface EditorViewProps {
   mode: ThemeMode;
@@ -103,6 +126,15 @@ const copyToClipboard = async (content: string): Promise<boolean> => {
   }
 };
 
+function countLinesFast(content: string): number {
+  let count = 1;
+  let pos = -1;
+  while ((pos = content.indexOf('\n', pos + 1)) !== -1) {
+    count++;
+  }
+  return count;
+}
+
 const expiryLabels: Record<ExpiryOption, string> = {
   never: 'Never',
   '1h': '1 Hour',
@@ -113,45 +145,86 @@ const expiryLabels: Record<ExpiryOption, string> = {
 // ── Component ────────────────────────────────────────────────────────
 
 export const EditorView: React.FC<EditorViewProps> = (props) => {
-  const { slug } = useParams<{ slug: string }>();
+  const { slug: rawSlug } = useParams<{ slug: string }>();
   const navigate = useNavigate();
-  const { text, isLocked, updateDocument, toggleLock, syncStatus, expiresAt, setExpiry } =
-    useDocument(slug || 'default');
 
-  const [snackbar, setSnackbar] = useState({ open: false, message: '', severity: 'success' as 'success' | 'error' });
+  // Route / slug validation & normalization guard against path traversal and reserved IDs
+  const slugValid = isValidSlug(rawSlug);
+  const normalizedFallback = useMemo(
+    () => (rawSlug ? normalizeSlug(rawSlug) : ''),
+    [rawSlug],
+  );
+
+  const activeSlug = slugValid ? rawSlug : 'default';
+
+  const {
+    text,
+    isLocked,
+    isExpired,
+    sizeError,
+    clearSizeError,
+    resetExpiredPad,
+    updateDocument,
+    toggleLock,
+    syncStatus,
+    expiresAt,
+    setExpiry,
+  } = useDocument(activeSlug);
+
+  const [snackbar, setSnackbar] = useState({
+    open: false,
+    message: '',
+    severity: 'success' as 'success' | 'error',
+  });
   const [showPreview, setShowPreview] = useState(false);
   const [showFindReplace, setShowFindReplace] = useState(false);
-  const [showLineNumbers, setShowLineNumbers] = useState(() => localStorage.getItem('onlinepad-linenums') === 'true');
-  const [fontSize, setFontSize] = useState(() => parseInt(localStorage.getItem('onlinepad-fontsize') || '16', 10));
+  const [showLineNumbers, setShowLineNumbers] = useState(() => safeGetLineNumbers());
+  const [fontSize, setFontSize] = useState(() => safeGetFontSize(16));
   const [zenMode, setZenMode] = useState(false);
   const [expiryMenuAnchor, setExpiryMenuAnchor] = useState<null | HTMLElement>(null);
   const [downloadMenuAnchor, setDownloadMenuAnchor] = useState<null | HTMLElement>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [qrShareOpen, setQrShareOpen] = useState(false);
   const [versionHistoryOpen, setVersionHistoryOpen] = useState(false);
+  const [recentPads, setRecentPads] = useState<string[]>([]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const gutterRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Persist preferences
+  const showToast = useCallback((message: string, severity: 'success' | 'error') => {
+    setSnackbar({ open: true, message, severity });
+  }, []);
+
+  // Surface document size errors cleanly as a toast
   useEffect(() => {
-    localStorage.setItem('onlinepad-linenums', String(showLineNumbers));
+    if (sizeError) {
+      showToast(sizeError, 'error');
+      clearSizeError();
+    }
+  }, [sizeError, showToast, clearSizeError]);
+
+  // Persist preferences safely
+  useEffect(() => {
+    safeSetLineNumbers(showLineNumbers);
   }, [showLineNumbers]);
 
   useEffect(() => {
-    localStorage.setItem('onlinepad-fontsize', String(fontSize));
+    safeSetFontSize(fontSize);
   }, [fontSize]);
 
-  // Track recent pads
+  // Track recent pads safely
   useEffect(() => {
-    if (slug) {
-      const recents: string[] = JSON.parse(localStorage.getItem('onlinepad-recents') || '[]');
-      const filtered = recents.filter((s) => s !== slug);
-      const newList = [slug, ...filtered].slice(0, 10);
-      localStorage.setItem('onlinepad-recents', JSON.stringify(newList));
+    if (slugValid && rawSlug) {
+      safeAddRecentPad(rawSlug);
     }
-  }, [slug]);
+  }, [slugValid, rawSlug]);
+
+  // Refresh recents list only when mobile drawer opens
+  useEffect(() => {
+    if (mobileMenuOpen) {
+      setRecentPads(safeGetRecentPads().filter((s) => s !== activeSlug));
+    }
+  }, [mobileMenuOpen, activeSlug]);
 
   // ── Keyboard shortcuts ─────────────────────────────────────────────
   useEffect(() => {
@@ -217,7 +290,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
 
     window.addEventListener('keydown', handler, true);
     return () => window.removeEventListener('keydown', handler, true);
-  }, []);
+  }, [showToast]);
 
   // ── Tab key support ────────────────────────────────────────────────
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -229,28 +302,28 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
       const start = textarea.selectionStart;
       const end = textarea.selectionEnd;
       const val = textarea.value;
-      const indent = '  '; // 2-space indent
+      const indent = '  ';
 
       if (e.shiftKey) {
-        // Outdent: remove leading spaces from each selected line
         const lineStart = val.lastIndexOf('\n', start - 1) + 1;
         const lineEnd = end;
         const selectedBlock = val.substring(lineStart, lineEnd);
         const outdented = selectedBlock.replace(/^  /gm, '');
         const diff = selectedBlock.length - outdented.length;
         const newText = val.substring(0, lineStart) + outdented + val.substring(lineEnd);
-        updateDocument(newText);
-        requestAnimationFrame(() => {
-          textarea.selectionStart = Math.max(lineStart, start - (diff > 0 ? 2 : 0));
-          textarea.selectionEnd = end - diff;
-        });
+        if (updateDocument(newText)) {
+          requestAnimationFrame(() => {
+            textarea.selectionStart = Math.max(lineStart, start - (diff > 0 ? 2 : 0));
+            textarea.selectionEnd = end - diff;
+          });
+        }
       } else {
-        // Insert tab
         const newText = val.substring(0, start) + indent + val.substring(end);
-        updateDocument(newText);
-        requestAnimationFrame(() => {
-          textarea.selectionStart = textarea.selectionEnd = start + indent.length;
-        });
+        if (updateDocument(newText)) {
+          requestAnimationFrame(() => {
+            textarea.selectionStart = textarea.selectionEnd = start + indent.length;
+          });
+        }
       }
     }
   };
@@ -260,14 +333,11 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
     updateDocument(e.target.value);
   };
 
-  const showToast = (message: string, severity: 'success' | 'error') => {
-    setSnackbar({ open: true, message, severity });
-  };
-
-  const copyUrl = async () => {
-    const ok = await copyToClipboard(window.location.href);
+  const copyUrl = useCallback(async () => {
+    const shareUrl = `${window.location.origin}${window.location.pathname}#/${activeSlug}`;
+    const ok = await copyToClipboard(shareUrl);
     showToast(ok ? 'URL copied to clipboard!' : 'Failed to copy URL', ok ? 'success' : 'error');
-  };
+  }, [activeSlug, showToast]);
 
   const copyContent = async () => {
     const ok = await copyToClipboard(text);
@@ -283,40 +353,12 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
 
   const handleVersionRestore = useCallback(
     (content: string) => {
-      updateDocument(content);
-      showToast('Version restored!', 'success');
-    },
-    [updateDocument],
-  );
-
-  // ── Sync gutter scroll with textarea ───────────────────────────────
-  const handleTextareaScroll = () => {
-    if (textareaRef.current && gutterRef.current) {
-      gutterRef.current.scrollTop = textareaRef.current.scrollTop;
-    }
-  };
-
-  const handleGutterWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (textareaRef.current) {
-      textareaRef.current.scrollTop += e.deltaY;
-    }
-  };
-
-  useEffect(() => {
-    if (showLineNumbers && textareaRef.current && gutterRef.current) {
-      gutterRef.current.scrollTop = textareaRef.current.scrollTop;
-    }
-  }, [showLineNumbers, fontSize, showPreview]);
-
-  useEffect(() => {
-    const handleResize = () => {
-      if (showLineNumbers && textareaRef.current && gutterRef.current) {
-        gutterRef.current.scrollTop = textareaRef.current.scrollTop;
+      if (updateDocument(content)) {
+        showToast('Version restored!', 'success');
       }
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, [showLineNumbers]);
+    },
+    [updateDocument, showToast],
+  );
 
   // ── Download ───────────────────────────────────────────────────────
   const downloadFile = (ext: 'txt' | 'md') => {
@@ -324,73 +366,84 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${slug || 'document'}.${ext}`;
+    a.download = `${sanitizeFilename(activeSlug)}.${ext}`;
     a.click();
     URL.revokeObjectURL(url);
     showToast(`Downloaded as .${ext}`, 'success');
   };
 
-  // ── File import ────────────────────────────────────────────────────
+  // ── File import (with size cap) ────────────────────────────────────
+  const readImportedFile = useCallback(
+    (file: File) => {
+      if (file.size > MAX_IMPORT_FILE_BYTES) {
+        showToast(
+          `File is too large (${Math.round(file.size / 1000)} KB). Max allowed is ${Math.round(MAX_IMPORT_FILE_BYTES / 1000)} KB.`,
+          'error',
+        );
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const content = ev.target?.result as string;
+        if (content !== null && content !== undefined) {
+          if (updateDocument(content)) {
+            showToast(`Imported "${file.name}"`, 'success');
+          }
+        }
+      };
+      reader.onerror = () => showToast('Failed to read file', 'error');
+      reader.readAsText(file);
+    },
+    [updateDocument, showToast],
+  );
+
   const handleFileImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const content = ev.target?.result as string;
-      if (content !== null && content !== undefined) {
-        updateDocument(content);
-        showToast(`Imported "${file.name}"`, 'success');
-      }
-    };
-    reader.onerror = () => showToast('Failed to read file', 'error');
-    reader.readAsText(file);
-
-    // Reset so re-importing the same file works
+    readImportedFile(file);
     e.target.value = '';
   };
 
-  // ── Drag & drop import ────────────────────────────────────────────
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
       e.preventDefault();
       if (isLocked) return;
       const file = e.dataTransfer.files[0];
       if (!file) return;
-
-      const reader = new FileReader();
-      reader.onload = (ev) => {
-        const content = ev.target?.result as string;
-        if (content !== null && content !== undefined) {
-          updateDocument(content);
-          showToast(`Imported "${file.name}"`, 'success');
-        }
-      };
-      reader.readAsText(file);
+      readImportedFile(file);
     },
-    [isLocked, updateDocument],
+    [isLocked, readImportedFile],
   );
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
   };
 
-  // ── Line numbers ───────────────────────────────────────────────────
-  const lineCount = text.split('\n').length;
+  // ── Computed editor metrics ────────────────────────────────────────
+  const lineCount = useMemo(
+    () => (showLineNumbers ? countLinesFast(text) : 1),
+    [showLineNumbers, text],
+  );
+  const lineHeightPx = Math.round(fontSize * 1.6);
 
-  // ── Expiry display ─────────────────────────────────────────────────
   const getExpiryLabel = (): string | null => {
     if (!expiresAt) return null;
     const now = new Date();
     const diff = expiresAt.getTime() - now.getTime();
     if (diff <= 0) return 'Expired';
-    const hours = Math.floor(diff / 3600000);
-    const days = Math.floor(diff / 86400000);
+    const hours = Math.floor(diff / 3_600_000);
+    const days = Math.floor(diff / 86_400_000);
     if (days > 0) return `Expires in ${days}d`;
     if (hours > 0) return `Expires in ${hours}h`;
-    const mins = Math.floor(diff / 60000);
+    const mins = Math.floor(diff / 60_000);
     return `Expires in ${mins}m`;
   };
+
+  // Redirect invalid slugs safely after all hooks are declared
+  if (!slugValid) {
+    return <Navigate to={normalizedFallback ? `/${normalizedFallback}` : '/'} replace />;
+  }
 
   // ── Render ─────────────────────────────────────────────────────────
   return (
@@ -455,7 +508,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
                   fontSize: { xs: '0.8rem', sm: '0.875rem' },
                 }}
               >
-                /{slug}
+                /{activeSlug}
               </Typography>
 
               {/* Sync status */}
@@ -494,11 +547,11 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
                     sx={{
                       display: 'flex',
                       alignItems: 'center',
-                      bgcolor: 'warning.main',
+                      bgcolor: isExpired ? 'error.main' : 'warning.main',
                       px: { xs: 0.75, sm: 1 },
                       py: 0.25,
                       borderRadius: 1,
-                      color: 'warning.contrastText',
+                      color: isExpired ? 'white' : 'warning.contrastText',
                       ml: 0.5,
                       flexShrink: 0,
                     }}
@@ -553,7 +606,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
 
               <Tooltip title={showPreview ? 'Hide Preview (Ctrl+Shift+P / Alt+P)' : 'Markdown Preview (Ctrl+Shift+P / Alt+P)'}>
                 <IconButton
-                  onClick={() => setShowPreview(!showPreview)}
+                  onClick={() => setShowPreview((p) => !p)}
                   color={showPreview ? 'primary' : 'default'}
                 >
                   {showPreview ? <EyeOff size={20} /> : <Eye size={20} />}
@@ -562,7 +615,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
 
               <Tooltip title="Find & Replace (Ctrl+H)">
                 <IconButton
-                  onClick={() => setShowFindReplace(!showFindReplace)}
+                  onClick={() => setShowFindReplace((p) => !p)}
                   color={showFindReplace ? 'primary' : 'default'}
                 >
                   <Search size={20} />
@@ -571,7 +624,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
 
               <Tooltip title={showLineNumbers ? 'Hide line numbers (Ctrl+Shift+L / Alt+L)' : 'Show line numbers (Ctrl+Shift+L / Alt+L)'}>
                 <IconButton
-                  onClick={() => setShowLineNumbers(!showLineNumbers)}
+                  onClick={() => setShowLineNumbers((p) => !p)}
                   color={showLineNumbers ? 'primary' : 'default'}
                 >
                   <Hash size={20} />
@@ -610,16 +663,20 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
                 </IconButton>
               </Tooltip>
 
-              <QRShare slug={slug || 'default'} />
+              <Tooltip title="QR code">
+                <IconButton onClick={() => setQrShareOpen(true)} color="default">
+                  <QrCode size={20} />
+                </IconButton>
+              </Tooltip>
 
-              <VersionHistory
-                slug={slug || 'default'}
-                currentText={text}
-                onRestore={handleVersionRestore}
-              />
+              <Tooltip title="Version history">
+                <IconButton onClick={() => setVersionHistoryOpen(true)} color="default">
+                  <History size={20} />
+                </IconButton>
+              </Tooltip>
 
               <Tooltip title={zenMode ? 'Exit Zen mode (F11 / Alt+Z)' : 'Zen mode (F11 / Alt+Z)'}>
-                <IconButton onClick={() => setZenMode(!zenMode)}>
+                <IconButton onClick={() => setZenMode((p) => !p)}>
                   {zenMode ? <Minimize size={20} /> : <Maximize size={20} />}
                 </IconButton>
               </Tooltip>
@@ -635,7 +692,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
                   alignItems: 'center',
                 }}
               >
-                <PresenceIndicator slug={slug || 'default'} />
+                <PresenceIndicator slug={activeSlug} />
                 <RecentPads />
                 <ThemeToggle {...props} />
               </Box>
@@ -650,17 +707,15 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
                 flexShrink: 0,
               }}
             >
-              {/* Quick Action: Copy */}
               <Tooltip title="Copy all content">
                 <IconButton onClick={copyContent} color="default" size="small">
                   <Copy size={18} />
                 </IconButton>
               </Tooltip>
 
-              {/* Quick Action: Markdown Preview */}
               <Tooltip title={showPreview ? 'Switch to Editor' : 'Markdown Preview'}>
                 <IconButton
-                  onClick={() => setShowPreview(!showPreview)}
+                  onClick={() => setShowPreview((p) => !p)}
                   color={showPreview ? 'primary' : 'default'}
                   size="small"
                 >
@@ -668,10 +723,8 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
                 </IconButton>
               </Tooltip>
 
-              {/* Theme Toggle */}
               <ThemeToggle {...props} />
 
-              {/* Mobile Menu Button: Opens full menu with all labeled options */}
               <Button
                 variant="outlined"
                 size="small"
@@ -699,6 +752,21 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
         </AppBar>
       )}
 
+      {/* Expired Pad Notice */}
+      {isExpired && (
+        <Alert
+          severity="warning"
+          action={
+            <Button color="inherit" size="small" onClick={resetExpiredPad}>
+              Clear & Start Fresh
+            </Button>
+          }
+          sx={{ borderRadius: 0 }}
+        >
+          This pad has expired. Previous content is hidden. Start typing or click "Clear & Start Fresh" to reuse this URL.
+        </Alert>
+      )}
+
       {/* Zen mode exit button */}
       {zenMode && (
         <Tooltip title="Exit Zen mode (F11)">
@@ -720,14 +788,18 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
         </Tooltip>
       )}
 
-      {/* ── Find & Replace panel ───────────────────────────────── */}
-      <FindReplace
-        open={showFindReplace}
-        onClose={() => setShowFindReplace(false)}
-        text={text}
-        onReplace={handleFindReplaceUpdate}
-        textareaRef={textareaRef}
-      />
+      {/* ── Find & Replace panel (lazy-loaded on demand) ──────── */}
+      {showFindReplace && (
+        <Suspense fallback={null}>
+          <FindReplace
+            open={showFindReplace}
+            onClose={() => setShowFindReplace(false)}
+            text={text}
+            onReplace={handleFindReplaceUpdate}
+            textareaRef={textareaRef}
+          />
+        </Suspense>
+      )}
 
       {/* ── Editor area ────────────────────────────────────────── */}
       <Container
@@ -754,37 +826,15 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
             flexDirection: 'row',
           }}
         >
-          {/* Line numbers gutter */}
+          {/* Virtualized Line numbers gutter */}
           {showLineNumbers && (
-            <Box
-              ref={gutterRef}
-              onWheel={handleGutterWheel}
-              sx={{
-                pr: 1.5,
-                mr: 1.5,
-                borderRight: '1px solid',
-                borderColor: 'divider',
-                overflowY: 'hidden',
-                userSelect: 'none',
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'flex-end',
-                pt: 0,
-                pb: '120px',
-                fontFamily: MONOSPACE_FONT,
-                fontSize: `${fontSize}px`,
-                lineHeight: 1.6,
-                color: 'text.disabled',
-                minWidth: `${Math.max(2, String(lineCount).length) * 0.7 + 0.5}em`,
-                flexShrink: 0,
-                height: '100%',
-              }}
-              aria-hidden="true"
-            >
-              {Array.from({ length: lineCount }, (_, i) => (
-                <div key={i + 1}>{i + 1}</div>
-              ))}
-            </Box>
+            <LineNumberGutter
+              lineCount={lineCount}
+              fontSize={fontSize}
+              lineHeightPx={lineHeightPx}
+              monospaceFont={MONOSPACE_FONT}
+              textareaRef={textareaRef}
+            />
           )}
 
           {/* Textarea */}
@@ -794,7 +844,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               value={text}
               onChange={handleChange}
               onKeyDown={handleKeyDown}
-              onScroll={handleTextareaScroll}
               placeholder={isLocked ? 'This pad is locked...' : 'Start typing...'}
               disabled={isLocked}
               autoFocus={!isLocked}
@@ -811,7 +860,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
                 background: 'transparent',
                 fontFamily: MONOSPACE_FONT,
                 fontSize: `${fontSize}px`,
-                lineHeight: 1.6,
+                lineHeight: `${lineHeightPx}px`,
                 color: 'inherit',
                 padding: 0,
                 margin: 0,
@@ -822,7 +871,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
           </Box>
         </Box>
 
-        {/* Markdown preview pane */}
+        {/* Markdown preview pane (lazy-loaded on demand) */}
         {showPreview && (
           <Box
             sx={{
@@ -835,7 +884,15 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               pl: { xs: 0, md: 3 },
             }}
           >
-            <MarkdownPreview content={text} />
+            <Suspense
+              fallback={
+                <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>
+                  <CircularProgress size={24} />
+                </Box>
+              }
+            >
+              <MarkdownPreview content={text} />
+            </Suspense>
           </Box>
         )}
       </Container>
@@ -852,12 +909,26 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
         onClose={() => setDownloadMenuAnchor(null)}
         PaperProps={{ sx: { borderRadius: 2, minWidth: 160 } }}
       >
-        <MenuItem onClick={() => { downloadFile('txt'); setDownloadMenuAnchor(null); }}>
-          <ListItemIcon><Download size={16} /></ListItemIcon>
+        <MenuItem
+          onClick={() => {
+            downloadFile('txt');
+            setDownloadMenuAnchor(null);
+          }}
+        >
+          <ListItemIcon>
+            <Download size={16} />
+          </ListItemIcon>
           <ListItemText>Download .txt</ListItemText>
         </MenuItem>
-        <MenuItem onClick={() => { downloadFile('md'); setDownloadMenuAnchor(null); }}>
-          <ListItemIcon><Download size={16} /></ListItemIcon>
+        <MenuItem
+          onClick={() => {
+            downloadFile('md');
+            setDownloadMenuAnchor(null);
+          }}
+        >
+          <ListItemIcon>
+            <Download size={16} />
+          </ListItemIcon>
           <ListItemText>Download .md</ListItemText>
         </MenuItem>
       </Menu>
@@ -878,35 +949,45 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
             onClick={() => {
               setExpiry(opt);
               setExpiryMenuAnchor(null);
-              showToast(opt === 'never' ? 'Expiry removed' : `Pad will expire in ${expiryLabels[opt].toLowerCase()}`, 'success');
+              showToast(
+                opt === 'never'
+                  ? 'Expiry removed'
+                  : `Pad will expire in ${expiryLabels[opt].toLowerCase()}`,
+                'success',
+              );
             }}
-            selected={
-              opt === 'never'
-                ? !expiresAt
-                : false
-            }
+            selected={opt === 'never' ? !expiresAt : false}
           >
-            <ListItemIcon><Timer size={16} /></ListItemIcon>
+            <ListItemIcon>
+              <Timer size={16} />
+            </ListItemIcon>
             <ListItemText>{expiryLabels[opt]}</ListItemText>
           </MenuItem>
         ))}
       </Menu>
 
-      {/* ── Hidden controlled dialogs for mobile menu ─────────── */}
-      <QRShare
-        slug={slug || 'default'}
-        open={qrShareOpen}
-        onClose={() => setQrShareOpen(false)}
-        hideTrigger
-      />
-      <VersionHistory
-        slug={slug || 'default'}
-        currentText={text}
-        onRestore={handleVersionRestore}
-        open={versionHistoryOpen}
-        onClose={() => setVersionHistoryOpen(false)}
-        hideTrigger
-      />
+      {/* ── Lazy-loaded dialogs & drawers ───────────────────────── */}
+      {qrShareOpen && (
+        <Suspense fallback={null}>
+          <QRShare
+            slug={activeSlug}
+            open={qrShareOpen}
+            onClose={() => setQrShareOpen(false)}
+            hideTrigger
+          />
+        </Suspense>
+      )}
+      {versionHistoryOpen && (
+        <Suspense fallback={null}>
+          <VersionHistory
+            slug={activeSlug}
+            onRestore={handleVersionRestore}
+            open={versionHistoryOpen}
+            onClose={() => setVersionHistoryOpen(false)}
+            hideTrigger
+          />
+        </Suspense>
+      )}
 
       {/* ── Mobile Menu Drawer ──────────────────────────────────── */}
       <Drawer
@@ -939,7 +1020,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
             <MousePointer2 size={20} color="var(--mui-palette-primary-main, #3b82f6)" />
             <Box sx={{ minWidth: 0 }}>
               <Typography variant="subtitle2" noWrap sx={{ fontWeight: 700 }}>
-                /{slug}
+                /{activeSlug}
               </Typography>
               <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>
                 Options & Actions
@@ -961,7 +1042,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
             Actions & Sharing
           </Typography>
           <List dense disablePadding>
-            {/* Copy All Content */}
             <ListItemButton
               onClick={() => {
                 copyContent();
@@ -980,7 +1060,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               />
             </ListItemButton>
 
-            {/* Share Link */}
             <ListItemButton
               onClick={() => {
                 copyUrl();
@@ -999,7 +1078,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               />
             </ListItemButton>
 
-            {/* QR Code */}
             <ListItemButton
               onClick={() => {
                 setMobileMenuOpen(false);
@@ -1057,7 +1135,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               </Box>
             </Box>
 
-            {/* Import File */}
             <ListItemButton
               onClick={() => {
                 setMobileMenuOpen(false);
@@ -1088,13 +1165,12 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
             View & Editor Tools
           </Typography>
           <List dense disablePadding>
-            {/* Markdown Preview */}
             <ListItem
               secondaryAction={
                 <Switch
                   edge="end"
                   checked={showPreview}
-                  onChange={() => setShowPreview(!showPreview)}
+                  onChange={() => setShowPreview((p) => !p)}
                   size="small"
                 />
               }
@@ -1111,7 +1187,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               />
             </ListItem>
 
-            {/* Find & Replace */}
             <ListItemButton
               onClick={() => {
                 setShowFindReplace(true);
@@ -1130,13 +1205,12 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               />
             </ListItemButton>
 
-            {/* Line Numbers */}
             <ListItem
               secondaryAction={
                 <Switch
                   edge="end"
                   checked={showLineNumbers}
-                  onChange={() => setShowLineNumbers(!showLineNumbers)}
+                  onChange={() => setShowLineNumbers((p) => !p)}
                   size="small"
                 />
               }
@@ -1153,7 +1227,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               />
             </ListItem>
 
-            {/* Read-Only Lock */}
             <ListItem
               secondaryAction={
                 <Switch
@@ -1177,7 +1250,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               />
             </ListItem>
 
-            {/* Zen Mode */}
             <ListItemButton
               onClick={() => {
                 setZenMode(true);
@@ -1207,7 +1279,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
             Document Settings & History
           </Typography>
           <List dense disablePadding>
-            {/* Auto-Expiry */}
             <Box sx={{ px: 1.5, py: 1, borderRadius: 2, bgcolor: 'action.hover', my: 0.5 }}>
               <Box sx={{ display: 'flex', alignItems: 'center', mb: 1 }}>
                 <ListItemIcon sx={{ minWidth: 40, color: 'text.primary' }}>
@@ -1247,7 +1318,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               </Box>
             </Box>
 
-            {/* Version History */}
             <ListItemButton
               onClick={() => {
                 setMobileMenuOpen(false);
@@ -1266,7 +1336,6 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
               />
             </ListItemButton>
 
-            {/* Recent Pads in Drawer */}
             <Box sx={{ px: 1.5, py: 1, borderRadius: 2, my: 0.5 }}>
               <Box sx={{ display: 'flex', alignItems: 'center', mb: 0.5 }}>
                 <ListItemIcon sx={{ minWidth: 40, color: 'text.primary' }}>
@@ -1279,39 +1348,30 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
                   secondaryTypographyProps={{ fontSize: '0.75rem' }}
                 />
               </Box>
-              {(() => {
-                const recents: string[] = JSON.parse(localStorage.getItem('onlinepad-recents') || '[]').filter(
-                  (s: string) => s !== slug,
-                );
-                if (recents.length === 0) {
-                  return (
-                    <Typography variant="caption" sx={{ color: 'text.disabled', pl: 5, display: 'block' }}>
-                      No other recent documents
-                    </Typography>
-                  );
-                }
-                return (
-                  <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5, pl: 5, mt: 0.5 }}>
-                    {recents.slice(0, 5).map((r) => (
-                      <Chip
-                        key={r}
-                        label={`/${r}`}
-                        size="small"
-                        icon={<FileText size={12} />}
-                        clickable
-                        onClick={() => {
-                          setMobileMenuOpen(false);
-                          navigate(`/${r}`);
-                        }}
-                        sx={{ borderRadius: 1.5, fontSize: '0.75rem', height: 26 }}
-                      />
-                    ))}
-                  </Box>
-                );
-              })()}
+              {recentPads.length === 0 ? (
+                <Typography variant="caption" sx={{ color: 'text.disabled', pl: 5, display: 'block' }}>
+                  No other recent documents
+                </Typography>
+              ) : (
+                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5, pl: 5, mt: 0.5 }}>
+                  {recentPads.slice(0, 5).map((r) => (
+                    <Chip
+                      key={r}
+                      label={`/${r}`}
+                      size="small"
+                      icon={<FileText size={12} />}
+                      clickable
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        navigate(`/${r}`);
+                      }}
+                      sx={{ borderRadius: 1.5, fontSize: '0.75rem', height: 26 }}
+                    />
+                  ))}
+                </Box>
+              )}
             </Box>
 
-            {/* Theme Toggle in Drawer */}
             <ListItem
               secondaryAction={
                 <Switch
@@ -1341,7 +1401,7 @@ export const EditorView: React.FC<EditorViewProps> = (props) => {
       <Snackbar
         open={snackbar.open}
         autoHideDuration={3000}
-        onClose={() => setSnackbar({ ...snackbar, open: false })}
+        onClose={() => setSnackbar((prev) => ({ ...prev, open: false }))}
       >
         <Alert severity={snackbar.severity} sx={{ width: '100%' }}>
           {snackbar.message}

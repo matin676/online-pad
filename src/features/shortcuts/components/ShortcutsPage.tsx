@@ -32,8 +32,6 @@ import {
   MousePointer2,
   Smartphone,
   Code2,
-  Sparkles,
-  BookOpen,
   Check,
 } from 'lucide-react';
 import { ThemeMode, AccentColor } from '../../../theme';

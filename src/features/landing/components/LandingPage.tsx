@@ -20,6 +20,7 @@ import {
 import { ThemeMode, AccentColor } from '../../../theme';
 import { ThemeToggle } from '../../../components/common/ThemeToggle';
 import { RecentPads } from '../../../components/common/RecentPads';
+import { MAX_SLUG_LENGTH, normalizeSlug } from '../../../utils/security';
 
 interface LandingPageProps {
   mode: ThemeMode;
@@ -45,13 +46,18 @@ const generateRandomSlug = (): string => {
 
 export const LandingPage: React.FC<LandingPageProps> = (props) => {
   const [slug, setSlug] = useState('');
+  const [slugError, setSlugError] = useState('');
   const navigate = useNavigate();
 
   const handleJoin = (e: React.FormEvent) => {
     e.preventDefault();
-    if (slug.trim()) {
-      navigate(`/${slug.trim()}`);
+    const safeSlug = normalizeSlug(slug);
+    if (!safeSlug) {
+      setSlugError('Please enter a valid pad name (letters, numbers, hyphens, or underscores).');
+      return;
     }
+    setSlugError('');
+    navigate(`/${safeSlug}`);
   };
 
   const handleRandomPad = () => {
@@ -181,13 +187,13 @@ export const LandingPage: React.FC<LandingPageProps> = (props) => {
             width: '100%',
             maxWidth: 500,
             border: '1px solid',
-            borderColor: 'divider',
+            borderColor: slugError ? 'error.main' : 'divider',
             borderRadius: '50px',
             bgcolor: 'background.paper',
             transition: 'all 0.2s',
             boxShadow: '0 4px 20px rgba(0,0,0,0.05)',
             '&:focus-within': {
-              borderColor: 'primary.main',
+              borderColor: slugError ? 'error.main' : 'primary.main',
               boxShadow: (theme) => `0 0 0 2px ${theme.palette.primary.main}33`,
             },
           }}
@@ -197,7 +203,7 @@ export const LandingPage: React.FC<LandingPageProps> = (props) => {
               variant="body1"
               sx={{ color: 'text.disabled', fontWeight: 500, display: { xs: 'none', sm: 'block' } }}
             >
-              onlinepad.com/
+              online-pad/
             </Typography>
             <Typography
               variant="body1"
@@ -210,7 +216,11 @@ export const LandingPage: React.FC<LandingPageProps> = (props) => {
               placeholder="your-slug"
               variant="standard"
               value={slug}
-              onChange={(e) => setSlug(e.target.value)}
+              onChange={(e) => {
+                setSlug(e.target.value);
+                if (slugError) setSlugError('');
+              }}
+              inputProps={{ maxLength: MAX_SLUG_LENGTH }}
               InputProps={{
                 disableUnderline: true,
                 style: { fontWeight: 500, color: 'var(--mui-palette-text-primary)' },
@@ -242,6 +252,12 @@ export const LandingPage: React.FC<LandingPageProps> = (props) => {
             </Box>
           </Button>
         </Paper>
+
+        {slugError && (
+          <Typography variant="caption" color="error" sx={{ mt: 1 }}>
+            {slugError}
+          </Typography>
+        )}
 
         {/* Divider */}
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, width: '100%', maxWidth: 500, my: 3 }}>

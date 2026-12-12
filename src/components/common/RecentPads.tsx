@@ -1,43 +1,40 @@
-import React from 'react';
-import { 
-  IconButton, 
-  Menu, 
-  MenuItem, 
-  Typography, 
-  Box, 
+import React, { memo } from 'react';
+import {
+  IconButton,
+  Menu,
+  MenuItem,
+  Typography,
+  Box,
   Tooltip,
   ListItemIcon,
-  ListItemText
+  ListItemText,
 } from '@mui/material';
 import { History, FileText, X } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import { safeGetRecentPads, safeRemoveRecentPad } from '../../utils/security';
 
-export const RecentPads: React.FC = () => {
+export const RecentPads: React.FC = memo(() => {
   const [anchorEl, setAnchorEl] = React.useState<null | HTMLElement>(null);
   const [recents, setRecents] = React.useState<string[]>([]);
   const navigate = useNavigate();
 
   React.useEffect(() => {
-    const list = JSON.parse(localStorage.getItem('onlinepad-recents') || '[]');
-    setRecents(list);
-  }, []); // Run on mount
+    setRecents(safeGetRecentPads());
+  }, []);
 
   const removeRecent = (slug: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    const newList = recents.filter(s => s !== slug);
-    localStorage.setItem('onlinepad-recents', JSON.stringify(newList));
-    setRecents(newList);
+    setRecents(safeRemoveRecentPad(slug));
   };
 
   return (
     <Box>
       <Tooltip title="Recent Pads">
-        <IconButton 
+        <IconButton
           onClick={(e) => {
-            const list = JSON.parse(localStorage.getItem('onlinepad-recents') || '[]');
-            setRecents(list);
+            setRecents(safeGetRecentPads());
             setAnchorEl(e.currentTarget);
-          }} 
+          }}
           color="default"
           aria-label="recent-pads"
         >
@@ -50,21 +47,21 @@ export const RecentPads: React.FC = () => {
         open={Boolean(anchorEl)}
         onClose={() => setAnchorEl(null)}
         PaperProps={{
-          sx: { mt: 1.5, borderRadius: 2, minWidth: 220, maxHeight: 300 }
+          sx: { mt: 1.5, borderRadius: 2, minWidth: 220, maxHeight: 300 },
         }}
       >
         <Typography variant="overline" sx={{ px: 2, py: 1, color: 'text.disabled', display: 'block' }}>
           Recent Documents
         </Typography>
-        
+
         {recents.length === 0 ? (
           <MenuItem disabled>
             <Typography variant="body2">No recent pads</Typography>
           </MenuItem>
         ) : (
           recents.map((slug) => (
-            <MenuItem 
-              key={slug} 
+            <MenuItem
+              key={slug}
               onClick={() => {
                 navigate(`/${slug}`);
                 setAnchorEl(null);
@@ -75,13 +72,13 @@ export const RecentPads: React.FC = () => {
                 <ListItemIcon sx={{ minWidth: 32 }}>
                   <FileText size={16} />
                 </ListItemIcon>
-                <ListItemText 
-                  primary={slug} 
-                  primaryTypographyProps={{ variant: 'body2', noWrap: true, sx: { maxWidth: 120 } }} 
+                <ListItemText
+                  primary={slug}
+                  primaryTypographyProps={{ variant: 'body2', noWrap: true, sx: { maxWidth: 120 } }}
                 />
               </Box>
-              <IconButton 
-                size="small" 
+              <IconButton
+                size="small"
                 onClick={(e) => removeRecent(slug, e)}
                 sx={{ ml: 1, opacity: 0.5, '&:hover': { opacity: 1 } }}
               >
@@ -93,4 +90,6 @@ export const RecentPads: React.FC = () => {
       </Menu>
     </Box>
   );
-};
+});
+
+RecentPads.displayName = 'RecentPads';
